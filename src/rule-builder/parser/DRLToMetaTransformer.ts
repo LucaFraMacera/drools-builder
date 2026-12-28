@@ -92,6 +92,39 @@ function extractBalanced(text: string, open: string, close: string): string {
   return text.slice(start + 1)
 }
 
+function readBlockOrStatement(text: string): { body: string; consumed: number } | null {
+  if (text.startsWith('{')) {
+    const body = extractBalanced(text, '{', '}')
+    return { body, consumed: body.length + 2 }
+  }
+  const compoundEnd = compoundStatementEnd(text)
+  if (compoundEnd !== -1) {
+    const trailingSemi = text.slice(compoundEnd).match(/^\s*;/)
+    return { body: text.slice(0, compoundEnd), consumed: compoundEnd + (trailingSemi ? trailingSemi[0].length : 0) }
+  }
+  const semi = indexAtDepth0(text, ';')
+  if (semi === -1) return null
+  return { body: text.slice(0, semi + 1), consumed: semi + 1 }
+}
+
+function compoundStatementEnd(text: string): number {
+  if (/^(if|for|while|switch|modify)\s*\(/.test(text)) {
+    const nested = parseNextConsequence(text)
+    return nested ? text.trimEnd().length - nested.rest.trimEnd().length : -1
+  }
+  if (/^try\b/.test(text)) {
+    let end = 0
+    let header = text.match(/^try\s*(?=\{)/)
+    while (header) {
+      const block = text.slice(end + header[0].length)
+      end += header[0].length + extractBalanced(block, '{', '}').length + 2
+      header = text.slice(end).match(/^\s*(?:catch\s*\([^)]*\)|finally)\s*(?=\{)/)
+    }
+    return end > 0 ? end : -1
+  }
+  return -1
+}
+
 /** Strips single-line (//) and block (/* *\/) comments from DRL. */
 function stripComments(drl: string): string {
   return drl
@@ -445,40 +478,38 @@ function parseNextConsequence(text: string): { consequence: Consequence; rest: s
   const t = text.trim()
   if (!t) return null
 
-  // while (...) { ... }
+  // while (...) { ... }   or   while (...) stmt;
   if (/^while\s*\(/.test(t)) {
     const condition = extractBalanced(t, '(', ')')
     const afterCond = t.slice(t.indexOf('(') + condition.length + 2).trim()
-    const body = extractBalanced(afterCond, '{', '}')
-    const endIdx = afterCond.indexOf('{') + body.length + 2
+    const bodyRead = readBlockOrStatement(afterCond)
+    if (!bodyRead) return { consequence: { kind: 'RawConsequence', code: t }, rest: '' }
     return {
-      consequence: { kind: 'WhileConsequence', condition: condition.trim(), body: parseConsequences(body) },
-      rest: afterCond.slice(endIdx)
+      consequence: { kind: 'WhileConsequence', condition: condition.trim(), body: parseConsequences(bodyRead.body) },
+      rest: afterCond.slice(bodyRead.consumed)
     }
   }
 
-  // for (...) { ... }  — enhanced for-each or classic for
+  // for (...) { ... }   or   for (...) stmt;   — enhanced for-each or classic for
   if (/^for\s*\(/.test(t)) {
     const header = extractBalanced(t, '(', ')')
     const afterHeader = t.slice(t.indexOf('(') + header.length + 2).trim()
-    const body = extractBalanced(afterHeader, '{', '}')
-    const endIdx = afterHeader.indexOf('{') + body.length + 2
+    const bodyRead = readBlockOrStatement(afterHeader)
+    if (!bodyRead) return { consequence: { kind: 'RawConsequence', code: t }, rest: '' }
     const colonIdx = indexAtDepth0(header, ':')
     if (colonIdx !== -1 && indexAtDepth0(header, ';') === -1) {
-      // for-each: "Type varName : collection"
       const parts = header.slice(0, colonIdx).trim().split(/\s+/)
       const varName = parts.pop()!
       const typeName = parts.join(' ')
       return {
-        consequence: { kind: 'ForEachConsequence', typeName, varName, collection: header.slice(colonIdx + 1).trim(), body: parseConsequences(body) },
-        rest: afterHeader.slice(endIdx)
+        consequence: { kind: 'ForEachConsequence', typeName, varName, collection: header.slice(colonIdx + 1).trim(), body: parseConsequences(bodyRead.body) },
+        rest: afterHeader.slice(bodyRead.consumed)
       }
     } else {
-      // regular for: "init; condition; update"
       const parts = splitAtDepth0(header, ';')
       return {
-        consequence: { kind: 'ForConsequence', init: (parts[0] ?? '').trim(), condition: (parts[1] ?? '').trim(), update: (parts[2] ?? '').trim(), body: parseConsequences(body) },
-        rest: afterHeader.slice(endIdx)
+        consequence: { kind: 'ForConsequence', init: (parts[0] ?? '').trim(), condition: (parts[1] ?? '').trim(), update: (parts[2] ?? '').trim(), body: parseConsequences(bodyRead.body) },
+        rest: afterHeader.slice(bodyRead.consumed)
       }
     }
   }
@@ -495,26 +526,29 @@ function parseNextConsequence(text: string): { consequence: Consequence; rest: s
     }
   }
 
-  // if (...) { ... } else { ... }
+  // if (...) { ... } else { ... }   or unbraced single-statement form
   if (/^if\s*\(/.test(t)) {
     const condition = extractBalanced(t, '(', ')')
     const afterCond = t.slice(t.indexOf('(') + condition.length + 2).trim()
-    const thenBlock = extractBalanced(afterCond, '{', '}')
-    const thenConsequences = parseConsequences(thenBlock)
-    let afterThen = afterCond.slice(afterCond.indexOf('{') + thenBlock.length + 2).trim()
+    const thenRead = readBlockOrStatement(afterCond)
+    if (!thenRead) return { consequence: { kind: 'RawConsequence', code: t }, rest: '' }
+    const thenConsequences = parseConsequences(thenRead.body)
+    let afterThen = afterCond.slice(thenRead.consumed).trim()
     let elseConsequences: IfConsequence['else']
     if (/^else\s+if\s*\(/.test(afterThen)) {
-      // else if — parse recursively as a nested IfConsequence in the else branch
       const elseIfText = afterThen.slice(afterThen.search(/\bif\s*\(/))
       const elseIfResult = parseNextConsequence(elseIfText)
       if (elseIfResult) {
         elseConsequences = [elseIfResult.consequence]
         afterThen = elseIfResult.rest.trim()
       }
-    } else if (/^else\s*\{/.test(afterThen)) {
-      const elseBlock = extractBalanced(afterThen, '{', '}')
-      elseConsequences = parseConsequences(elseBlock)
-      afterThen = afterThen.slice(afterThen.indexOf('{') + elseBlock.length + 2).trim()
+    } else if (/^else\b/.test(afterThen)) {
+      const afterElseKeyword = afterThen.slice('else'.length).trim()
+      const elseRead = readBlockOrStatement(afterElseKeyword)
+      if (elseRead) {
+        elseConsequences = parseConsequences(elseRead.body)
+        afterThen = afterElseKeyword.slice(elseRead.consumed).trim()
+      }
     }
     return {
       consequence: { kind: 'IfConsequence', condition: condition.trim(), then: thenConsequences, ...(elseConsequences && { else: elseConsequences }) },

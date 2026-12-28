@@ -361,6 +361,101 @@ describe('DRLToMetaTransformer — consequences', () => {
   })
 })
 
+// ─── Single statements without braces ─────────────────────────────────────────
+
+describe('DRLToMetaTransformer — statements without braces', () => {
+  it('keeps the body of an if and the statement after it', () => {
+    const rule = parseThen('if (x > 10) bonus = 2.0;\nretract( $p );')
+    expect(rule.consequences).toHaveLength(2)
+    expect(rule.consequences[0]).toMatchObject({
+      kind: 'IfConsequence',
+      condition: 'x > 10',
+      then: [{ kind: 'RawConsequence', code: 'bonus = 2.0' }],
+    })
+    expect(rule.consequences[1]).toMatchObject({ kind: 'RetractConsequence' })
+  })
+
+  it('parses if / else if / else', () => {
+    const rule = parseThen('if (a) insert( new A() );\nelse if (b) insert( new B() );\nelse retract( $p );\nupdate( $q );')
+    expect(rule.consequences).toHaveLength(2)
+    const outer = rule.consequences[0] as any
+    expect(outer.then).toMatchObject([{ kind: 'InsertConsequence', objectExpression: 'new A()' }])
+    expect(outer.else).toHaveLength(1)
+    expect(outer.else[0]).toMatchObject({ kind: 'IfConsequence', condition: 'b' })
+    expect(outer.else[0].then).toMatchObject([{ kind: 'InsertConsequence', objectExpression: 'new B()' }])
+    expect(outer.else[0].else).toMatchObject([{ kind: 'RetractConsequence' }])
+  })
+
+  it('parses an if with braces followed by an else without them', () => {
+    const rule = parseThen('if (a) {\n  insert( new A() );\n} else retract( $p );\nupdate( $q );')
+    expect(rule.consequences).toHaveLength(2)
+    const c = rule.consequences[0] as any
+    expect(c.then).toMatchObject([{ kind: 'InsertConsequence' }])
+    expect(c.else).toMatchObject([{ kind: 'RetractConsequence' }])
+  })
+
+  it('parses an if without braces followed by an else with them', () => {
+    const rule = parseThen('if (a) insert( new A() );\nelse {\n  retract( $p );\n}\nupdate( $q );')
+    expect(rule.consequences).toHaveLength(2)
+    const c = rule.consequences[0] as any
+    expect(c.then).toMatchObject([{ kind: 'InsertConsequence' }])
+    expect(c.else).toMatchObject([{ kind: 'RetractConsequence' }])
+  })
+
+  it('does not end the statement at a semicolon inside a string', () => {
+    const rule = parseThen('if (a) utils.log("one;two");\nretract( $p );')
+    expect(rule.consequences).toHaveLength(2)
+    const c = rule.consequences[0] as any
+    expect(c.then).toHaveLength(1)
+    expect(JSON.stringify(c.then[0])).toContain('one;two')
+  })
+
+  it.each([
+    ['while', 'while (a) retract( $p );', 'WhileConsequence'],
+    ['for-each', 'for (Object o : list) retract( $p );', 'ForEachConsequence'],
+    ['classic for', 'for (int i = 0; i < 3; i++) retract( $p );', 'ForConsequence'],
+  ])('keeps the body of a %s loop', (_name, loop, kind) => {
+    const rule = parseThen(`${loop}\nupdate( $q );`)
+    expect(rule.consequences).toHaveLength(2)
+    expect(rule.consequences[0]).toMatchObject({ kind, body: [{ kind: 'RetractConsequence' }] })
+  })
+
+  it.each([
+    ['if', 'if (b) { retract( $p ); }', 'IfConsequence'],
+    ['for', 'for (int i = 0; i < 3; i++) { retract( $p ); }', 'ForConsequence'],
+    ['while', 'while (b) { retract( $p ); }', 'WhileConsequence'],
+    ['switch', 'switch (n) { case 1: retract( $p ); break; }', 'SwitchConsequence'],
+    ['modify', 'modify( $p ) { setScore( 1 ) }', 'ModifyConsequence'],
+    ['modify ended by a semicolon', 'modify( $p ) { setScore( 1 ) };', 'ModifyConsequence'],
+    ['try', 'try { a(); } catch (Exception e) { b(); } finally { c(); }', 'RawConsequence'],
+  ])('keeps the statement after a nested %s outside the if', (_name, nested, kind) => {
+    const rule = parseThen(`if (a) ${nested}\nupdate( $q );`)
+    expect(rule.consequences).toHaveLength(2)
+    const outer = rule.consequences[0] as any
+    expect(outer.then).toHaveLength(1)
+    expect(outer.then[0]).toMatchObject({ kind })
+    expect(JSON.stringify(rule.consequences[1])).toContain('$q')
+  })
+
+  it('attaches an else to the nearest if', () => {
+    const rule = parseThen('if (a) if (b) insert( new A() ); else retract( $p );\nupdate( $q );')
+    expect(rule.consequences).toHaveLength(2)
+    const outer = rule.consequences[0] as any
+    expect(outer.else).toBeUndefined()
+    expect(outer.then).toHaveLength(1)
+    expect(outer.then[0].then).toMatchObject([{ kind: 'InsertConsequence' }])
+    expect(outer.then[0].else).toMatchObject([{ kind: 'RetractConsequence' }])
+  })
+
+  it('keeps the else of the outer if after a nested try', () => {
+    const rule = parseThen('if (a) try { x(); } catch (Exception e) { y(); }\nelse retract( $p );\nupdate( $q );')
+    expect(rule.consequences).toHaveLength(2)
+    const outer = rule.consequences[0] as any
+    expect(outer.then).toHaveLength(1)
+    expect(outer.else).toMatchObject([{ kind: 'RetractConsequence' }])
+  })
+})
+
 // ─── Nested if consequence ────────────────────────────────────────────────────
 
 describe('DRLToMetaTransformer — nested IfConsequence', () => {
