@@ -1,6 +1,6 @@
 {
   "name": "drools-builder",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "TypeScript library for building Drools rules programmatically",
   "repository": {
     "type": "git",
