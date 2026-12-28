@@ -1,8 +1,9 @@
 import type {
   AccumulateFunction, AccumulatePattern, AndCondition, AttributeDeclaration,
-  ClassDeclaration, Condition, Consequence, Constraint, ConstraintOperator,
-  DroolsFile, FactPattern, FromCondition, FunctionDefinition, GlobalDefinition,
-  IfConsequence, Modification, Rule
+  CaseConsequence, ClassDeclaration, Condition, Consequence, Constraint,
+  ConstraintOperator, DroolsFile, FactPattern, FromCondition, FunctionDefinition,
+  GlobalDefinition, IfConsequence, Modification, Rule
+  // VarDeclConsequence and MethodCallConsequence are build-only — not parsed from DRL
 } from '../metamodel/types'
 
 // ─── LOW-LEVEL UTILITIES ─────────────────────────────────────────────────────
@@ -100,6 +101,11 @@ function stripComments(drl: string): string {
 
 // ─── FILE-LEVEL PARSING ───────────────────────────────────────────────────────
 
+function parsePackage(drl: string): string | undefined {
+  const m = drl.match(/^\s*package\s+([\w.]+)\s*;?/m)
+  return m ? m[1].trim() : undefined
+}
+
 function parseImports(drl: string): string[] {
   const imports: string[] = []
   const re = /^\s*import\s+([^\s;]+)\s*;?/gm
@@ -118,7 +124,7 @@ function parseGlobals(drl: string): GlobalDefinition[] {
 
 function extractRuleBlocks(drl: string): string[] {
   const blocks: string[] = []
-  const re = /\brule\s+(?:"[^"]*"|'[^']*')[\s\S]*?\bend\b/g
+  const re = /\brule\s+(?:"[^"]*"|'[^']*')[\s\S]*?\bend\b(?=\s*(?:\n|$))/g
   let m: RegExpExecArray | null
   while ((m = re.exec(drl)) !== null) blocks.push(m[0])
   return blocks
@@ -126,16 +132,17 @@ function extractRuleBlocks(drl: string): string[] {
 
 function parseFunctions(drl: string): FunctionDefinition[] {
   const results: FunctionDefinition[] = []
-  // Matches: function <returnType> <name>(<params>) { <body> }
-  // ([^{}]*(?:\{[^{}]*\}[^{}]*)*) handles one level of nested braces (e.g. if blocks)
-  const re = /\bfunction\s+([\w<>?,\s\[\]]+?)\s+(\w+)\s*\(([^)]*)\)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g
+  // Regex matches the signature; extractBalanced handles the body at any nesting depth
+  const re = /\bfunction\s+([\w<>?,\s\[\]]+?)\s+(\w+)\s*\(([^)]*)\)\s*\{/g
   let m: RegExpExecArray | null
   while ((m = re.exec(drl)) !== null) {
+    const fromBrace = drl.slice(m.index + m[0].length - 1)
+    const body = extractBalanced(fromBrace, '{', '}')
     results.push({
       returnType: m[1].trim(),
       name: m[2].trim(),
       params: m[3].trim(),
-      body: parseConsequences(m[4].trim())
+      body: parseConsequences(body.trim())
     })
   }
   return results
@@ -143,7 +150,7 @@ function parseFunctions(drl: string): FunctionDefinition[] {
 
 function parseDeclarations(drl: string): ClassDeclaration[] {
   const results: ClassDeclaration[] = []
-  const re = /\bdeclare\s+(\w+)\s*([\s\S]*?)\bend\b/g
+  const re = /\bdeclare\s+(\w+)\s*([\s\S]*?)\bend\b(?=\s*(?:\n|$))/g
   let m: RegExpExecArray | null
   while ((m = re.exec(drl)) !== null) {
     const className = m[1].trim()
@@ -187,7 +194,7 @@ function extractWhenBlock(block: string): string {
 }
 
 function extractThenBlock(block: string): string {
-  const m = block.match(/\bthen\b([\s\S]*?)\bend\b/)
+  const m = block.match(/\bthen\b([\s\S]*?)\bend\b(?=\s*(?:\n|$))/)
   return m ? m[1].trim() : ''
 }
 
@@ -390,6 +397,38 @@ function parseFrom(text: string, fromIdx: number): FromCondition {
 
 // ─── CONSEQUENCE PARSING ─────────────────────────────────────────────────────
 
+function parseSwitchBody(body: string): { cases: CaseConsequence[], default?: Consequence[] } {
+  const cases: CaseConsequence[] = []
+  let defaultBody: Consequence[] | undefined
+
+  // Collect positions of 'case VALUE:' and 'default:'
+  const markers: Array<{ index: number; headerLen: number; type: 'case' | 'default'; value?: string }> = []
+  const caseRe = /\bcase\s+([^:]+):/g
+  const defRe  = /\bdefault\s*:/g
+  let m: RegExpExecArray | null
+
+  while ((m = caseRe.exec(body)) !== null)
+    markers.push({ index: m.index, headerLen: m[0].length, type: 'case', value: m[1].trim() })
+  while ((m = defRe.exec(body)) !== null)
+    markers.push({ index: m.index, headerLen: m[0].length, type: 'default' })
+
+  markers.sort((a, b) => a.index - b.index)
+
+  for (let i = 0; i < markers.length; i++) {
+    const marker = markers[i]
+    const contentStart = marker.index + marker.headerLen
+    const contentEnd   = i + 1 < markers.length ? markers[i + 1].index : body.length
+    const content = body.slice(contentStart, contentEnd).trim()
+
+    if (marker.type === 'case')
+      cases.push({ kind: 'CaseConsequence', value: marker.value!, body: parseConsequences(content) })
+    else
+      defaultBody = parseConsequences(content)
+  }
+
+  return { cases, ...(defaultBody !== undefined && { default: defaultBody }) }
+}
+
 function parseConsequences(then: string): Consequence[] {
   const consequences: Consequence[] = []
   let remaining = then.trim()
@@ -406,6 +445,56 @@ function parseNextConsequence(text: string): { consequence: Consequence; rest: s
   const t = text.trim()
   if (!t) return null
 
+  // while (...) { ... }
+  if (/^while\s*\(/.test(t)) {
+    const condition = extractBalanced(t, '(', ')')
+    const afterCond = t.slice(t.indexOf('(') + condition.length + 2).trim()
+    const body = extractBalanced(afterCond, '{', '}')
+    const endIdx = afterCond.indexOf('{') + body.length + 2
+    return {
+      consequence: { kind: 'WhileConsequence', condition: condition.trim(), body: parseConsequences(body) },
+      rest: afterCond.slice(endIdx)
+    }
+  }
+
+  // for (...) { ... }  — enhanced for-each or classic for
+  if (/^for\s*\(/.test(t)) {
+    const header = extractBalanced(t, '(', ')')
+    const afterHeader = t.slice(t.indexOf('(') + header.length + 2).trim()
+    const body = extractBalanced(afterHeader, '{', '}')
+    const endIdx = afterHeader.indexOf('{') + body.length + 2
+    const colonIdx = indexAtDepth0(header, ':')
+    if (colonIdx !== -1 && indexAtDepth0(header, ';') === -1) {
+      // for-each: "Type varName : collection"
+      const parts = header.slice(0, colonIdx).trim().split(/\s+/)
+      const varName = parts.pop()!
+      const typeName = parts.join(' ')
+      return {
+        consequence: { kind: 'ForEachConsequence', typeName, varName, collection: header.slice(colonIdx + 1).trim(), body: parseConsequences(body) },
+        rest: afterHeader.slice(endIdx)
+      }
+    } else {
+      // regular for: "init; condition; update"
+      const parts = splitAtDepth0(header, ';')
+      return {
+        consequence: { kind: 'ForConsequence', init: (parts[0] ?? '').trim(), condition: (parts[1] ?? '').trim(), update: (parts[2] ?? '').trim(), body: parseConsequences(body) },
+        rest: afterHeader.slice(endIdx)
+      }
+    }
+  }
+
+  // switch (...) { case ...: ... default: ... }
+  if (/^switch\s*\(/.test(t)) {
+    const expression = extractBalanced(t, '(', ')')
+    const afterExpr = t.slice(t.indexOf('(') + expression.length + 2).trim()
+    const switchBody = extractBalanced(afterExpr, '{', '}')
+    const endIdx = afterExpr.indexOf('{') + switchBody.length + 2
+    return {
+      consequence: { kind: 'SwitchConsequence', expression: expression.trim(), ...parseSwitchBody(switchBody) },
+      rest: afterExpr.slice(endIdx)
+    }
+  }
+
   // if (...) { ... } else { ... }
   if (/^if\s*\(/.test(t)) {
     const condition = extractBalanced(t, '(', ')')
@@ -414,7 +503,15 @@ function parseNextConsequence(text: string): { consequence: Consequence; rest: s
     const thenConsequences = parseConsequences(thenBlock)
     let afterThen = afterCond.slice(afterCond.indexOf('{') + thenBlock.length + 2).trim()
     let elseConsequences: IfConsequence['else']
-    if (/^else\s*\{/.test(afterThen)) {
+    if (/^else\s+if\s*\(/.test(afterThen)) {
+      // else if — parse recursively as a nested IfConsequence in the else branch
+      const elseIfText = afterThen.slice(afterThen.search(/\bif\s*\(/))
+      const elseIfResult = parseNextConsequence(elseIfText)
+      if (elseIfResult) {
+        elseConsequences = [elseIfResult.consequence]
+        afterThen = elseIfResult.rest.trim()
+      }
+    } else if (/^else\s*\{/.test(afterThen)) {
       const elseBlock = extractBalanced(afterThen, '{', '}')
       elseConsequences = parseConsequences(elseBlock)
       afterThen = afterThen.slice(afterThen.indexOf('{') + elseBlock.length + 2).trim()
@@ -463,6 +560,37 @@ function parseNextConsequence(text: string): { consequence: Consequence; rest: s
     }
   }
 
+  // Variable declaration: Type name = value;
+  // Type starts with uppercase (class) or is a known primitive
+  const varDeclMatch = t.match(/^((?:[A-Z][\w<>., [\]]*|int|double|float|long|boolean|char|byte|short)\s+)(\w+)\s*=\s*/)
+  if (varDeclMatch) {
+    const typeName = varDeclMatch[1].trim()
+    const name = varDeclMatch[2]
+    const afterDecl = t.slice(varDeclMatch[0].length)
+    const semiIdx2 = indexAtDepth0(afterDecl, ';')
+    if (semiIdx2 !== -1) {
+      return {
+        consequence: { kind: 'VarDeclConsequence', typeName, name, value: afterDecl.slice(0, semiIdx2).trim() },
+        rest: afterDecl.slice(semiIdx2 + 1)
+      }
+    }
+  }
+
+  // Method call on a local variable: identifier.method(args);
+  // identifier starts with lowercase (distinguishes from class names and $bindings)
+  const methodCallMatch = t.match(/^([a-z]\w*)\.(\w+)\(/)
+  if (methodCallMatch) {
+    const object = methodCallMatch[1]
+    const method = methodCallMatch[2]
+    const afterMethod = t.slice(object.length + 1 + method.length)
+    const args = extractBalanced(afterMethod, '(', ')')
+    const rest = afterMethod.slice(args.length + 2).replace(/^\s*;/, '')
+    return {
+      consequence: { kind: 'MethodCallConsequence', object, method, args: args.trim() },
+      rest
+    }
+  }
+
   // Any other statement ending with ;
   const semiIdx = indexAtDepth0(t, ';')
   if (semiIdx !== -1)
@@ -476,7 +604,7 @@ function parseModifications(block: string): Modification[] {
     .map(s => s.trim())
     .filter(Boolean)
     .map(text => {
-      const m = text.match(/^(\w+)\s*\(([\s\S]*)\)$/)
+      const m = text.match(/^(\w+)\s*\(([\s\S]*)\)\s*;?\s*$/)
       if (!m) return { method: text, args: [] }
       const args = m[2].trim() ? splitAtDepth0(m[2].trim(), ',').map(a => a.trim()) : []
       return { method: m[1], args }
@@ -491,6 +619,7 @@ export const DRLToMetaTransformer = {
     const clean = stripComments(drl)
     return {
       name: 'parsed',
+      package: parsePackage(clean),
       imports: [...new Set(parseImports(clean))],
       globals: parseGlobals(clean),
       declarations: parseDeclarations(clean),
